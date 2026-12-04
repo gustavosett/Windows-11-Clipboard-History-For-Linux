@@ -49,6 +49,12 @@ body {
   background: rgb(255, 255, 255);
 }
 
+@media (prefers-color-scheme: dark) {
+  :root.no-transparency body {
+    background: rgb(40, 40, 40);
+  }
+}
+
 :root.no-transparency.dark body {
   background: rgb(40, 40, 40);
 }

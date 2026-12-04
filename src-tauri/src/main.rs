@@ -887,8 +887,14 @@ fn main() {
                 .cloned()
                 .ok_or("Main window config missing from tauri.conf.json")?;
             main_config.transparent = !rendering_env::get_rendering_env().transparency_disabled;
-            let main_window =
-                tauri::WebviewWindowBuilder::from_config(app.handle(), &main_config)?.build()?;
+            let mut main_builder =
+                tauri::WebviewWindowBuilder::from_config(app.handle(), &main_config)?;
+            if !main_config.transparent {
+                main_builder = main_builder.initialization_script(
+                    "document.documentElement.classList.add('no-transparency');",
+                );
+            }
+            let main_window = main_builder.build()?;
 
             // This runs only for the primary instance, after the
             // single-instance plugin has rejected shortcut helper processes.
