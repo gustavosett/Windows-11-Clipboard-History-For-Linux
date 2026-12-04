@@ -45,6 +45,14 @@ body {
   background: transparent;
 }
 
+:root.no-transparency body {
+  background: rgb(255, 255, 255);
+}
+
+:root.no-transparency.dark body {
+  background: rgb(40, 40, 40);
+}
+
 /* Make the app draggable from certain areas */
 [data-tauri-drag-region] {
   -webkit-app-region: drag;

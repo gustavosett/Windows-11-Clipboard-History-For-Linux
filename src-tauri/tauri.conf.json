@@ -19,6 +19,7 @@
       {
         "title": "Clipboard History",
         "label": "main",
+        "create": false,
         "width": 360,
         "height": 480,
         "minWidth": 300,

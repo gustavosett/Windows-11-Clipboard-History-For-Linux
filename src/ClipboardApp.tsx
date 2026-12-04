@@ -96,6 +96,14 @@ function ClipboardApp() {
   const renderingEnv = useRenderingEnv()
   const isDark = useThemeMode(settings.theme_mode)
 
+  useEffect(() => {
+    if (renderingEnv.transparency_disabled) {
+      document.documentElement.classList.add('no-transparency')
+    } else {
+      document.documentElement.classList.remove('no-transparency')
+    }
+  }, [renderingEnv.transparency_disabled])
+
   // When transparency is disabled (NVIDIA / AppImage) force opacity to fully opaque
   const effectiveDarkOpacity = renderingEnv.transparency_disabled
     ? 1
