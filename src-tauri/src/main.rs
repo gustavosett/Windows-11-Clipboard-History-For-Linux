@@ -877,6 +877,25 @@ fn main() {
         .setup(move |app| {
             let app_handle = app.handle().clone();
 
+            // Built here instead of startup so native GTK/WebKit transparency can be gated on rendering_env.
+            let mut main_config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .cloned()
+                .ok_or("Main window config missing from tauri.conf.json")?;
+            main_config.transparent = !rendering_env::get_rendering_env().transparency_disabled;
+            let mut main_builder =
+                tauri::WebviewWindowBuilder::from_config(app.handle(), &main_config)?;
+            if !main_config.transparent {
+                main_builder = main_builder.initialization_script(
+                    "document.documentElement.classList.add('no-transparency');",
+                );
+            }
+            let main_window = main_builder.build()?;
+
             // This runs only for the primary instance, after the
             // single-instance plugin has rejected shortcut helper processes.
             // Starting it earlier would hotplug a temporary keyboard every
@@ -887,10 +906,8 @@ fn main() {
             // FIRST THING: If started in background mode, immediately hide the main window
             // This runs before anything else to prevent the window from appearing
             if start_in_background_clone {
-                if let Some(main_window) = app.get_webview_window("main") {
-                    let _ = main_window.hide();
-                    println!("[Setup] Immediately hiding main window for background mode");
-                }
+                let _ = main_window.hide();
+                println!("[Setup] Immediately hiding main window for background mode");
             }
 
             // Auto-migrate old autostart entries to use the wrapper script
