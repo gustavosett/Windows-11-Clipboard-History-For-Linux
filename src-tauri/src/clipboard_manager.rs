@@ -180,6 +180,16 @@ impl ClipboardItem {
 
 // --- Manager Logic ---
 
+/// Snapshot of the markers that keep our own pastes out of the history. A
+/// paste abandoned before anything reached the clipboard puts them back, so a
+/// later copy of the same content is not dropped as an echo of that paste.
+#[derive(Debug, Clone)]
+pub struct PasteMarkers {
+    text: Option<String>,
+    image_hash: Option<u64>,
+    added_text_hash: Option<u64>,
+}
+
 /// Manages clipboard operations and history
 pub struct ClipboardManager {
     history: Vec<ClipboardItem>,
@@ -659,6 +669,20 @@ impl ClipboardManager {
         self.last_added_text_hash = Some(calculate_hash(&text));
     }
 
+    pub fn paste_markers(&self) -> PasteMarkers {
+        PasteMarkers {
+            text: self.last_pasted_text.clone(),
+            image_hash: self.last_pasted_image_hash,
+            added_text_hash: self.last_added_text_hash,
+        }
+    }
+
+    pub fn restore_paste_markers(&mut self, markers: PasteMarkers) {
+        self.last_pasted_text = markers.text;
+        self.last_pasted_image_hash = markers.image_hash;
+        self.last_added_text_hash = markers.added_text_hash;
+    }
+
     pub fn paste_item(&mut self, item: &ClipboardItem) -> Result<(), String> {
         self.paste_item_with_clipboard_state(item, false)
     }
@@ -945,5 +969,36 @@ fn wait_for_clipboard_helper_ready(
                 return Err(format!("Failed to inspect {} status: {}", command, error));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manager(name: &str) -> ClipboardManager {
+        let path = std::env::temp_dir().join(format!(
+            "clipboard-history-test-{}-{}.json",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        ClipboardManager::new(path, 10)
+    }
+
+    #[test]
+    fn pasted_text_echo_is_not_added_to_history() {
+        let mut manager = manager("echo");
+        manager.mark_text_as_pasted("hello");
+        assert!(manager.add_text("hello".to_string(), None).is_none());
+    }
+
+    #[test]
+    fn restored_markers_let_a_later_copy_of_the_same_text_in() {
+        let mut manager = manager("restored");
+        let markers = manager.paste_markers();
+        manager.mark_text_as_pasted("hello");
+        manager.restore_paste_markers(markers);
+        assert!(manager.add_text("hello".to_string(), None).is_some());
     }
 }

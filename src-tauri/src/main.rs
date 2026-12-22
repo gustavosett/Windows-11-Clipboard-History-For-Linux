@@ -12,7 +12,7 @@ use tauri::{
     WindowEvent,
 };
 use win11_clipboard_history_lib::autostart_manager;
-use win11_clipboard_history_lib::clipboard_manager::{ClipboardItem, ClipboardManager};
+use win11_clipboard_history_lib::clipboard_manager::{ClipboardItem, ClipboardManager, PasteMarkers};
 use win11_clipboard_history_lib::config_manager::{resolve_window_position, ConfigManager};
 use win11_clipboard_history_lib::emoji_manager::{EmojiManager, EmojiUsage};
 use win11_clipboard_history_lib::focus_manager::x11_robust_activate;
@@ -167,11 +167,13 @@ async fn paste_item(app: AppHandle, state: State<'_, AppState>, id: String) -> R
             // 2. On Wayland, publish the selection while the popup still has
             // keyboard focus. Doing it after the hide would need a helper
             // that takes focus right when the keystroke is sent.
+            let markers = state.clipboard_manager.lock().paste_markers();
             let clipboard_ready = PasteHelper::publish_while_focused(&state, &item);
 
             // 3. Prepare Environment (Hide Window -> Restore Focus)
             WindowController::hide(&app);
-            PasteHelper::prepare_target_window(&app).await?;
+            PasteHelper::prepare_target_window_or_unmark(&app, &state, markers, clipboard_ready)
+                .await?;
 
             // 4. Perform Paste
             let mut manager = state.clipboard_manager.lock();
@@ -215,12 +217,17 @@ async fn paste_text(
     }
 
     // 1. On Wayland, publish the selection while the popup still has focus
-    state.clipboard_manager.lock().mark_text_as_pasted(&text);
+    let markers = {
+        let mut manager = state.clipboard_manager.lock();
+        let markers = manager.paste_markers();
+        manager.mark_text_as_pasted(&text);
+        markers
+    };
     let clipboard_ready = is_wayland() && own_selection::set_text_while_focused(&text);
 
     // 2. Prepare Environment
     WindowController::hide(&app);
-    PasteHelper::prepare_target_window(&app).await?;
+    PasteHelper::prepare_target_window_or_unmark(&app, &state, markers, clipboard_ready).await?;
 
     // 3. Set Clipboard, unless the popup already published it
     if !clipboard_ready {
@@ -334,6 +341,24 @@ impl PasteHelper {
         state.clipboard_manager.lock().mark_as_pasted(item);
         // Not under the manager lock: this waits for the GTK main thread.
         item.content.publish_while_focused()
+    }
+
+    /// Like [`Self::prepare_target_window`], but when it fails and nothing was
+    /// published, puts the paste markers back as they were before the paste:
+    /// no clipboard change is coming to consume them, so they would otherwise
+    /// drop a later copy of the same content. When the selection was published,
+    /// that content consumes the markers itself and they are left alone.
+    async fn prepare_target_window_or_unmark(
+        app: &AppHandle,
+        state: &State<'_, AppState>,
+        markers: PasteMarkers,
+        clipboard_ready: bool,
+    ) -> Result<(), String> {
+        let result = Self::prepare_target_window(app).await;
+        if result.is_err() && !clipboard_ready {
+            state.clipboard_manager.lock().restore_paste_markers(markers);
+        }
+        result
     }
 
     /// Restores focus to the previous window and waits for it to settle.

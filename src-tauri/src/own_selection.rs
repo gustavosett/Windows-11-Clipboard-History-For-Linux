@@ -103,13 +103,17 @@ fn application_has_keyboard_focus() -> bool {
 
 /// Runs `work` on the GTK main thread and returns its result, or `None` if
 /// the main loop did not get to it in time.
+///
+/// `MainContext::invoke` would run `work` right here, on the calling thread,
+/// whenever the main context has no owner; an idle source always runs on the
+/// thread that iterates the main context.
 fn on_main_thread<T, F>(work: F) -> Option<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
     let (result_tx, result_rx) = mpsc::channel();
-    gtk::glib::MainContext::default().invoke(move || {
+    gtk::glib::idle_add_once(move || {
         let _ = result_tx.send(work());
     });
     result_rx.recv_timeout(MAIN_THREAD_TIMEOUT).ok()
