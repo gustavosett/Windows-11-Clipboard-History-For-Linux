@@ -80,6 +80,24 @@ pub enum ClipboardContent {
     },
 }
 
+impl ClipboardContent {
+    /// Publishes this content through the application's own focused window.
+    /// Returns `false` when it was not written and a regular clipboard writer
+    /// must be used instead.
+    pub fn publish_while_focused(&self) -> bool {
+        match self {
+            ClipboardContent::Text(text) => crate::own_selection::set_text_while_focused(text),
+            ClipboardContent::RichText { plain, html } => {
+                crate::own_selection::set_html_while_focused(html, plain)
+            }
+            ClipboardContent::Image { base64, .. } => match BASE64.decode(base64) {
+                Ok(png) => crate::own_selection::set_png_while_focused(png),
+                Err(_) => false,
+            },
+        }
+    }
+}
+
 /// A single clipboard history item
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipboardItem {
@@ -161,6 +179,16 @@ impl ClipboardItem {
 }
 
 // --- Manager Logic ---
+
+/// Snapshot of the markers that keep our own pastes out of the history. A
+/// paste abandoned before anything reached the clipboard puts them back, so a
+/// later copy of the same content is not dropped as an echo of that paste.
+#[derive(Debug, Clone)]
+pub struct PasteMarkers {
+    text: Option<String>,
+    image_hash: Option<u64>,
+    added_text_hash: Option<u64>,
+}
 
 /// Manages clipboard operations and history
 pub struct ClipboardManager {
@@ -641,9 +669,40 @@ impl ClipboardManager {
         self.last_added_text_hash = Some(calculate_hash(&text));
     }
 
+    pub fn paste_markers(&self) -> PasteMarkers {
+        PasteMarkers {
+            text: self.last_pasted_text.clone(),
+            image_hash: self.last_pasted_image_hash,
+            added_text_hash: self.last_added_text_hash,
+        }
+    }
+
+    pub fn restore_paste_markers(&mut self, markers: PasteMarkers) {
+        self.last_pasted_text = markers.text;
+        self.last_pasted_image_hash = markers.image_hash;
+        self.last_added_text_hash = markers.added_text_hash;
+    }
+
     pub fn paste_item(&mut self, item: &ClipboardItem) -> Result<(), String> {
+        self.paste_item_with_clipboard_state(item, false)
+    }
+
+    /// Pastes `item`. `clipboard_ready` tells that the caller already
+    /// published the item's content as the clipboard selection, so only the
+    /// keystroke is left to do.
+    pub fn paste_item_with_clipboard_state(
+        &mut self,
+        item: &ClipboardItem,
+        clipboard_ready: bool,
+    ) -> Result<(), String> {
         // 1. Prevent loop: Mark as pasted before OS action
         self.mark_as_pasted(item);
+
+        if clipboard_ready {
+            self.simulate_paste_action()?;
+            self.move_item_to_top(&item.id);
+            return Ok(());
+        }
 
         // 2. Write content to OS clipboard
         match &item.content {
@@ -910,5 +969,36 @@ fn wait_for_clipboard_helper_ready(
                 return Err(format!("Failed to inspect {} status: {}", command, error));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manager(name: &str) -> ClipboardManager {
+        let path = std::env::temp_dir().join(format!(
+            "clipboard-history-test-{}-{}.json",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        ClipboardManager::new(path, 10)
+    }
+
+    #[test]
+    fn pasted_text_echo_is_not_added_to_history() {
+        let mut manager = manager("echo");
+        manager.mark_text_as_pasted("hello");
+        assert!(manager.add_text("hello".to_string(), None).is_none());
+    }
+
+    #[test]
+    fn restored_markers_let_a_later_copy_of_the_same_text_in() {
+        let mut manager = manager("restored");
+        let markers = manager.paste_markers();
+        manager.mark_text_as_pasted("hello");
+        manager.restore_paste_markers(markers);
+        assert!(manager.add_text("hello".to_string(), None).is_some());
     }
 }

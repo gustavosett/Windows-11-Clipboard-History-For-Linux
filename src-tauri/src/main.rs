@@ -12,12 +12,15 @@ use tauri::{
     WindowEvent,
 };
 use win11_clipboard_history_lib::autostart_manager;
-use win11_clipboard_history_lib::clipboard_manager::{ClipboardItem, ClipboardManager};
+use win11_clipboard_history_lib::clipboard_manager::{
+    ClipboardItem, ClipboardManager, PasteMarkers,
+};
 use win11_clipboard_history_lib::config_manager::{resolve_window_position, ConfigManager};
 use win11_clipboard_history_lib::emoji_manager::{EmojiManager, EmojiUsage};
 use win11_clipboard_history_lib::focus_manager::x11_robust_activate;
 use win11_clipboard_history_lib::focus_manager::{restore_focused_window, save_focused_window};
 use win11_clipboard_history_lib::input_simulator::simulate_paste_keystroke;
+use win11_clipboard_history_lib::own_selection;
 use win11_clipboard_history_lib::permission_checker;
 use win11_clipboard_history_lib::rendering_env;
 use win11_clipboard_history_lib::session::is_wayland;
@@ -163,15 +166,24 @@ async fn paste_item(app: AppHandle, state: State<'_, AppState>, id: String) -> R
 
     match item {
         Some(item) => {
-            // 2. Prepare Environment (Hide Window -> Restore Focus)
+            // 2. On Wayland, publish the selection while the popup still has
+            // keyboard focus. Doing it after the hide would need a helper
+            // that takes focus right when the keystroke is sent.
+            let markers = state.clipboard_manager.lock().paste_markers();
+            let clipboard_ready = PasteHelper::publish_while_focused(&state, &item);
+
+            // 3. Prepare Environment (Hide Window -> Restore Focus)
             WindowController::hide(&app);
-            PasteHelper::prepare_target_window(&app).await?;
+            PasteHelper::prepare_target_window_or_unmark(&app, &state, markers, clipboard_ready)
+                .await?;
 
-            // 3. Perform Paste
+            // 4. Perform Paste
             let mut manager = state.clipboard_manager.lock();
-            manager.paste_item(&item).map_err(|e| e.to_string())?;
+            manager
+                .paste_item_with_clipboard_state(&item, clipboard_ready)
+                .map_err(|e| e.to_string())?;
 
-            // 4. Notify frontend of history change (item moved to top)
+            // 5. Notify frontend of history change (item moved to top)
             let history = manager.get_history();
             drop(manager); // Release lock before emitting
             let _ = app.emit("history-sync", &history);
@@ -206,18 +218,25 @@ async fn paste_text(
         }
     }
 
-    // 1. Prepare Environment
-    WindowController::hide(&app);
-    PasteHelper::prepare_target_window(&app).await?;
-
-    // 2. Set Clipboard & Mark
-    {
+    // 1. On Wayland, publish the selection while the popup still has focus
+    let markers = {
         let mut manager = state.clipboard_manager.lock();
+        let markers = manager.paste_markers();
         manager.mark_text_as_pasted(&text);
-        manager.set_text_robust(&text)?;
+        markers
+    };
+    let clipboard_ready = is_wayland() && own_selection::set_text_while_focused(&text);
+
+    // 2. Prepare Environment
+    WindowController::hide(&app);
+    PasteHelper::prepare_target_window_or_unmark(&app, &state, markers, clipboard_ready).await?;
+
+    // 3. Set Clipboard, unless the popup already published it
+    if !clipboard_ready {
+        state.clipboard_manager.lock().set_text_robust(&text)?;
     }
 
-    // 3. Simulate Paste
+    // 4. Simulate Paste
     simulate_paste_keystroke().map_err(|e| e.to_string())?;
 
     Ok(())
@@ -313,6 +332,40 @@ impl PasteHelper {
     const TARGET_READY_POLL_INTERVAL: Duration = Duration::from_millis(2);
     const TARGET_STABLE_SAMPLES: u8 = 2;
 
+    /// Publishes `item` through the popup's own focused window. Returns
+    /// `false` when a regular clipboard writer still has to run.
+    fn publish_while_focused(state: &State<'_, AppState>, item: &ClipboardItem) -> bool {
+        if !is_wayland() {
+            return false;
+        }
+        // The clipboard watcher must know about the content before it shows
+        // up, otherwise it would record the paste as a new copy.
+        state.clipboard_manager.lock().mark_as_pasted(item);
+        // Not under the manager lock: this waits for the GTK main thread.
+        item.content.publish_while_focused()
+    }
+
+    /// Like [`Self::prepare_target_window`], but when it fails and nothing was
+    /// published, puts the paste markers back as they were before the paste:
+    /// no clipboard change is coming to consume them, so they would otherwise
+    /// drop a later copy of the same content. When the selection was published,
+    /// that content consumes the markers itself and they are left alone.
+    async fn prepare_target_window_or_unmark(
+        app: &AppHandle,
+        state: &State<'_, AppState>,
+        markers: PasteMarkers,
+        clipboard_ready: bool,
+    ) -> Result<(), String> {
+        let result = Self::prepare_target_window(app).await;
+        if result.is_err() && !clipboard_ready {
+            state
+                .clipboard_manager
+                .lock()
+                .restore_paste_markers(markers);
+        }
+        result
+    }
+
     /// Restores focus to the previous window and waits for it to settle.
     /// This ensures keystrokes are sent to the correct application.
     async fn prepare_target_window(app: &AppHandle) -> Result<(), String> {
@@ -323,6 +376,11 @@ impl PasteHelper {
         Self::wait_for_popup_to_release_focus(app).await?;
 
         if is_wayland() {
+            // Wayland offers no way to query or restore another client's
+            // focus. The best available signal is that the compositor has
+            // processed our unmap, which is when it hands keyboard focus
+            // back to the previous surface.
+            Self::wait_for_compositor_to_process_hide(app).await?;
             return Ok(());
         }
 
@@ -341,9 +399,37 @@ impl PasteHelper {
         Ok(())
     }
 
-    /// Waits for Tauri's asynchronous hide/focus events to settle. On Wayland
-    /// this is the strongest target-readiness signal available; on X11 it is
-    /// the prerequisite for explicitly restoring the previously focused app.
+    /// Flushes the popup's unmap to the Wayland compositor and waits until
+    /// the compositor has processed it.
+    ///
+    /// `hide()` only updates toolkit state and queues the unmap in the client's
+    /// outgoing buffer, so `is_visible() == false` can be observed while the
+    /// compositor still considers the popup focused. A keystroke written to
+    /// uinput in that window reaches the compositor before the previous
+    /// surface regains keyboard focus and is lost. A display roundtrip orders
+    /// the keystroke after the unmap without guessing a delay.
+    async fn wait_for_compositor_to_process_hide(app: &AppHandle) -> Result<(), String> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        // GDK may only be used from the main thread.
+        app.run_on_main_thread(move || {
+            if let Some(display) = gtk::gdk::Display::default() {
+                display.sync();
+            }
+            let _ = done_tx.send(());
+        })
+        .map_err(|error| format!("Failed to schedule display sync: {}", error))?;
+
+        match tokio::time::timeout(Self::TARGET_READY_TIMEOUT, done_rx).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("Display sync was dropped before completing".to_string()),
+            Err(_) => Err("Timed out waiting for the compositor to process the hide".to_string()),
+        }
+    }
+
+    /// Waits for Tauri's asynchronous hide/focus events to settle. On X11 it
+    /// is the prerequisite for explicitly restoring the previously focused
+    /// app; on Wayland it must be followed by a compositor roundtrip.
     async fn wait_for_popup_to_release_focus(app: &AppHandle) -> Result<(), String> {
         let window = app
             .get_webview_window("main")
