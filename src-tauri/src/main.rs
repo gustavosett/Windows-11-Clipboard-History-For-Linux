@@ -12,7 +12,9 @@ use tauri::{
     WindowEvent,
 };
 use win11_clipboard_history_lib::autostart_manager;
-use win11_clipboard_history_lib::clipboard_manager::{ClipboardItem, ClipboardManager, PasteMarkers};
+use win11_clipboard_history_lib::clipboard_manager::{
+    ClipboardItem, ClipboardManager, PasteMarkers,
+};
 use win11_clipboard_history_lib::config_manager::{resolve_window_position, ConfigManager};
 use win11_clipboard_history_lib::emoji_manager::{EmojiManager, EmojiUsage};
 use win11_clipboard_history_lib::focus_manager::x11_robust_activate;
@@ -356,7 +358,10 @@ impl PasteHelper {
     ) -> Result<(), String> {
         let result = Self::prepare_target_window(app).await;
         if result.is_err() && !clipboard_ready {
-            state.clipboard_manager.lock().restore_paste_markers(markers);
+            state
+                .clipboard_manager
+                .lock()
+                .restore_paste_markers(markers);
         }
         result
     }
